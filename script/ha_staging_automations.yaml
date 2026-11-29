@@ -73,6 +73,7 @@
 
 - id: peblar_solar_test_controller_dev
   alias: Peblar solar test controller (DEV)
+  initial_state: false
   description: >-
     The slow loop starts on sustained grid export and stops on the SOC target;
     the minute loop trims Peblar current against a SOC-dependent battery power
@@ -495,6 +496,7 @@
 
 - id: peblar_restore_scheduled_charging_dev
   alias: Restore Peblar night schedule (DEV)
+  initial_state: false
   description: Restore the recorded 02:00–06:00 DEV schedule and 28 A limit after the solar trial.
   mode: single
   triggers:
@@ -526,6 +528,7 @@
 
 - id: growatt_tou_planner_write_test_dev
   alias: Growatt TOU planner write test (DEV)
+  initial_state: false
   description: >-
     One-shot staging-only bridge from the read-only planner result to the
     growatt_modbus action surface. It is armed explicitly and writes only the

@@ -123,9 +123,6 @@ fi
 if [[ -f requirements.txt && -f requirements_test_all.txt ]]; then
   uv pip install -r requirements.txt -r requirements_test_all.txt
 fi
-# - pytest-homeassistant-custom-component (installed separately in the devcontainer)
-log "Ensuring pytest-homeassistant-custom-component is available..."
-uv pip install --prerelease=allow --no-deps pytest-homeassistant-custom-component
 # - Pre-commit tooling (for linting/hooks like in devcontainer)
 if [[ -f requirements_test_pre_commit.txt ]]; then
   uv pip install -r requirements_test_pre_commit.txt || true

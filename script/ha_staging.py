@@ -25,6 +25,12 @@ CONFIG_DIR = STAGING_ROOT / "ha-config"
 STATE_PATH = STAGING_ROOT / "state.json"
 PID_PATH = STAGING_ROOT / "ha.pid"
 LOG_PATH = STAGING_ROOT / "home-assistant.log"
+PROC_ROOT = Path("/proc")
+STAGING_CORE_ROOT = STAGING_ROOT / "energy-history" / "ha-core-2026.11.3"
+STAGING_PYTHON = (
+    STAGING_ROOT / "energy-history" / "ha-core-2026.11.3-venv" / "bin" / "python"
+)
+STAGING_CORE_VERSION = "2026.11.3"
 ENTITY_REGISTRY_PATH = CONFIG_DIR / ".storage" / "core.entity_registry"
 LOVELACE_DASHBOARD_PATH = CONFIG_DIR / ".storage" / "lovelace.dashboard_staging"
 LOVELACE_REGISTRY_PATH = CONFIG_DIR / ".storage" / "lovelace_dashboards"
@@ -33,6 +39,24 @@ STAGING_AUTOMATIONS_SOURCE = REPO_ROOT / "script" / "ha_staging_automations.yaml
 GROWATT_ENTRY_NAME = "Growatt"
 GROWATT_LEGACY_ENTITY_PREFIX = "growatt_tcp_canary_"
 GROWATT_ENTITY_PREFIX = "growatt_"
+GROWATT_POWER_CONTROL_KEY = "inverter_power_control"
+P1_OLD_HOST = "p1-dongle-pro.local"
+P1_CURRENT_HOST = "p1-dongle-pro.home"
+CONTROL_AUTOMATION_IDS = (
+    "peblar_solar_test_controller_dev",
+    "peblar_restore_scheduled_charging_dev",
+    "growatt_tou_planner_write_test_dev",
+)
+HARDWARE_WRITE_MARKERS = (
+    ("action: growatt_modbus.write_", None),
+    ("action: switch.turn_on", "switch.peblar_"),
+    ("action: switch.turn_off", "switch.peblar_"),
+    ("action: number.set_value", "number.peblar_"),
+    ("action: select.select_option", "select.peblar_"),
+    ("action: button.press", "button.peblar_"),
+    ("action: homeassistant.turn_on", "peblar_"),
+    ("action: homeassistant.turn_off", "peblar_"),
+)
 GROWATT_SOURCE = (
     REPO_ROOT
     / "external"
@@ -73,6 +97,87 @@ def now_iso() -> str:
 def fail(message: str) -> int:
     print(f"Error: {message}", file=sys.stderr)
     return 2
+
+
+def validate_control_automation_content(content: str, source: str) -> None:
+    if content != source:
+        raise RuntimeError("staging automations differ from the guarded source file")
+
+    lines = content.splitlines()
+    for automation_id in CONTROL_AUTOMATION_IDS:
+        marker = f"- id: {automation_id}"
+        try:
+            start = lines.index(marker)
+        except ValueError as exc:
+            raise RuntimeError(
+                f"missing guarded staging automation: {automation_id}"
+            ) from exc
+        end = next(
+            (
+                index
+                for index in range(start + 1, len(lines))
+                if lines[index].startswith("- id: ")
+            ),
+            len(lines),
+        )
+        block = lines[start:end]
+        if not any(line.strip() == "initial_state: false" for line in block):
+            raise RuntimeError(
+                f"staging control automation must be disabled by default: {automation_id}"
+            )
+
+    blocks: list[list[str]] = []
+    for line in lines:
+        if line.startswith("- id: "):
+            blocks.append([line])
+        elif blocks:
+            blocks[-1].append(line)
+    for block in blocks:
+        block_content = "\n".join(block)
+        if any(
+            action in block_content and (target is None or target in block_content)
+            for action, target in HARDWARE_WRITE_MARKERS
+        ) and not any(line.strip() == "initial_state: false" for line in block):
+            automation_id = block[0].removeprefix("- id: ")
+            raise RuntimeError(
+                f"staging hardware-writing automation must be disabled by default: {automation_id}"
+            )
+
+
+def validate_peblar_startup_safety(
+    entries: list[dict[str, Any]], *, allow_device_config_patch: bool = False
+) -> None:
+    has_enabled_entry = any(
+        entry.get("domain") == "peblar" and entry.get("disabled_by") is None
+        for entry in entries
+    )
+    if has_enabled_entry and not allow_device_config_patch:
+        raise RuntimeError(
+            "staging start blocked: the Peblar integration may PATCH charger "
+            "config/user to enable its local API with read-write access; disable "
+            "the Peblar entry or pass the explicit approval flag before startup"
+        )
+
+
+def validate_staging_runtime() -> tuple[Path, Path]:
+    if not STAGING_CORE_ROOT.is_dir():
+        raise RuntimeError(f"missing staging Core worktree: {STAGING_CORE_ROOT}")
+    if not STAGING_PYTHON.is_file():
+        raise RuntimeError(f"missing staging Python runtime: {STAGING_PYTHON}")
+
+    result = subprocess.run(
+        [str(STAGING_PYTHON), "-m", "homeassistant", "--version"],
+        cwd=STAGING_CORE_ROOT,
+        capture_output=True,
+        check=True,
+        text=True,
+    )
+    version = result.stdout.strip()
+    if version != STAGING_CORE_VERSION:
+        raise RuntimeError(
+            f"staging requires Home Assistant {STAGING_CORE_VERSION}, found {version}"
+        )
+    return STAGING_CORE_ROOT, STAGING_PYTHON
 
 
 def require_staging_path(path: Path) -> None:
@@ -140,10 +245,23 @@ def configure_growatt() -> None:
         data["ip_address"] = "192.168.1.148"
         data["port"] = 5021
         data["address"] = 1
-        data["inverter_power_control"] = True
+        data[GROWATT_POWER_CONTROL_KEY] = False
+        entry.setdefault("options", {})[GROWATT_POWER_CONTROL_KEY] = False
         entry["disabled_by"] = None
     if found:
         path.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+
+
+def growatt_power_control_enabled(entry: dict[str, Any]) -> bool:
+    """Resolve the setting in the same precedence order as the integration."""
+    data = entry.get("data", {})
+    options = entry.get("options", {})
+    return bool(
+        options.get(
+            GROWATT_POWER_CONTROL_KEY,
+            data.get(GROWATT_POWER_CONTROL_KEY, False),
+        )
+    )
 
 
 def migrate_growatt_identity() -> None:
@@ -202,7 +320,9 @@ def migrate_growatt_identity() -> None:
                 entity["entity_id"] = replacement
         if changes:
             temporary = registry_path.with_suffix(".tmp")
-            temporary.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+            temporary.write_text(
+                json.dumps(document, indent=2) + "\n", encoding="utf-8"
+            )
             temporary.replace(registry_path)
 
     database_path = CONFIG_DIR / "home-assistant_v2.db"
@@ -289,6 +409,20 @@ def apply_staging_overrides(reset_sensitive_storage: bool = False) -> None:
         shutil.copy2(STAGING_AUTOMATIONS_SOURCE, CONFIG_DIR / "automations.yaml")
     else:
         (CONFIG_DIR / "automations.yaml").write_text("[]\n", encoding="utf-8")
+    rest_config = CONFIG_DIR / "rest.yaml"
+    if rest_config.is_symlink():
+        raise RuntimeError("refusing a symlinked staging REST configuration")
+    if not rest_config.exists():
+        rest_config.write_text("[]\n", encoding="utf-8")
+    elif rest_config.is_file():
+        rest_content = rest_config.read_text(encoding="utf-8")
+        if P1_OLD_HOST in rest_content:
+            rest_config.write_text(
+                rest_content.replace(P1_OLD_HOST, P1_CURRENT_HOST),
+                encoding="utf-8",
+            )
+    else:
+        raise RuntimeError("staging REST configuration is not a regular file")
     (CONFIG_DIR / "scripts.yaml").write_text("{}\n", encoding="utf-8")
     (CONFIG_DIR / "scenes.yaml").write_text("[]\n", encoding="utf-8")
     (CONFIG_DIR / "configuration.yaml").write_text(
@@ -305,6 +439,7 @@ automation: !include automations.yaml
 script: []
 scene: []
 python_script:
+rest: !include rest.yaml
 input_boolean:
   peblar_solar_test_armed:
     name: Peblar solar test armed
@@ -412,7 +547,8 @@ def sync(source: Path) -> None:
     write_state(state)
     apply_staging_overrides(reset_sensitive_storage=True)
     print(f"staging_config={CONFIG_DIR}")
-    print("growatt_actuator_controls=enabled")
+    print("growatt_actuator_controls=disabled")
+    print("control_automations=disabled_by_default")
     print("Growatt endpoint=192.168.1.148:5021 unit=1")
 
 
@@ -423,9 +559,40 @@ def validate(state: dict[str, Any]) -> None:
         raise RuntimeError("staging config resolves to production /config")
     if "5020" in (CONFIG_DIR / "configuration.yaml").read_text(encoding="utf-8"):
         raise RuntimeError("staging YAML contains the production Growatt port")
+    automation_path = CONFIG_DIR / "automations.yaml"
+    automation_content = automation_path.read_text(encoding="utf-8")
+    if STAGING_AUTOMATIONS_SOURCE.is_file():
+        validate_control_automation_content(
+            automation_content,
+            STAGING_AUTOMATIONS_SOURCE.read_text(encoding="utf-8"),
+        )
+    elif automation_content.strip() != "[]":
+        raise RuntimeError(
+            "staging automations must be empty when no source is present"
+        )
+
+    rest_content = (CONFIG_DIR / "rest.yaml").read_text(encoding="utf-8")
+    if P1_OLD_HOST in rest_content or P1_CURRENT_HOST not in rest_content:
+        raise RuntimeError("staging P1 REST source must use p1-dongle-pro.home")
+
     entries = load_entries().get("data", {}).get("entries", [])
     growatt_found = False
+    growatt_modbus_found = False
     for entry in entries:
+        if entry.get("domain") == "growatt_modbus":
+            growatt_modbus_found = True
+            data = entry.get("data", {})
+            if data.get("host") != "192.168.1.148" or data.get("port") != 5021:
+                raise RuntimeError(
+                    "Growatt Modbus staging entry must use 192.168.1.148:5021"
+                )
+            if entry.get("disabled_by") is not None:
+                raise RuntimeError("Growatt Modbus telemetry entry must be enabled")
+            if entry.get("title") != GROWATT_ENTRY_NAME:
+                raise RuntimeError("staging Modbus entry is not named Growatt")
+            if data.get("name") != GROWATT_ENTRY_NAME:
+                raise RuntimeError("staging Modbus data name is not Growatt")
+            continue
         if entry.get("domain") != "growatt_local":
             continue
         growatt_found = True
@@ -434,16 +601,14 @@ def validate(state: dict[str, Any]) -> None:
             raise RuntimeError(
                 "Growatt staging entry is not pinned to 192.168.1.148:5021"
             )
-        if not data.get("inverter_power_control"):
-            raise RuntimeError("Growatt power control must be enabled in staging")
+        if growatt_power_control_enabled(entry):
+            raise RuntimeError(
+                "legacy Growatt power controls must be disabled in staging"
+            )
     if not growatt_found:
         raise RuntimeError("staging source has no growatt_local config entry")
-    for entry in entries:
-        if entry.get("domain") == "growatt_modbus":
-            if entry.get("title") != GROWATT_ENTRY_NAME:
-                raise RuntimeError("staging Modbus entry is not named Growatt")
-            if entry.get("data", {}).get("name") != GROWATT_ENTRY_NAME:
-                raise RuntimeError("staging Modbus data name is not Growatt")
+    if not growatt_modbus_found:
+        raise RuntimeError("staging source has no growatt_modbus config entry")
     for name, source in (
         ("growatt_modbus", GROWATT_MODBUS_SOURCE),
         ("ems_contract", EMS_CONTRACT_SOURCE),
@@ -462,45 +627,104 @@ def validate(state: dict[str, Any]) -> None:
     if ENTITY_REGISTRY_PATH.exists() and GROWATT_LEGACY_ENTITY_PREFIX in (
         ENTITY_REGISTRY_PATH.read_text(encoding="utf-8")
     ):
-        raise RuntimeError("staging entity registry still contains the temporary Growatt identity")
+        raise RuntimeError(
+            "staging entity registry still contains the temporary Growatt identity"
+        )
 
 
-def process_running() -> bool:
-    if not PID_PATH.exists():
-        return False
+def _matches_staging_process(pid: int) -> bool:
     try:
-        pid = int(PID_PATH.read_text(encoding="ascii"))
-    except OSError, ValueError:
+        arguments = (PROC_ROOT / str(pid) / "cmdline").read_bytes().split(b"\0")
+    except FileNotFoundError:
         return False
-    try:
-        arguments = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
-        module_index = arguments.index(b"-m")
-        config_index = arguments.index(b"--config")
-    except OSError, ValueError:
+    except OSError as exc:
+        raise RuntimeError(
+            f"cannot inspect Home Assistant process {pid}: {exc}"
+        ) from exc
+    arguments = [argument for argument in arguments if argument]
+    if not arguments:
         return False
+
+    config_argument: bytes | None = None
+    for index, argument in enumerate(arguments):
+        if argument in {b"--config", b"-c"} and index + 1 < len(arguments):
+            config_argument = arguments[index + 1]
+            break
+        if argument.startswith(b"--config="):
+            config_argument = argument.partition(b"=")[2]
+            break
+    if config_argument is None:
+        return False
+    if Path(os.fsdecode(config_argument)).resolve() != CONFIG_DIR.resolve():
+        return False
+
+    executable = Path(os.fsdecode(arguments[0])).name
+    console_script = (
+        len(arguments) > 1 and Path(os.fsdecode(arguments[1])).name == "hass"
+    )
     return (
-        module_index + 1 < len(arguments)
-        and arguments[module_index + 1] == b"homeassistant"
-        and config_index + 1 < len(arguments)
-        and Path(os.fsdecode(arguments[config_index + 1])).resolve()
-        == CONFIG_DIR.resolve()
+        executable == "hass"
+        or console_script
+        or any(
+            argument == b"-m"
+            and index + 1 < len(arguments)
+            and arguments[index + 1] == b"homeassistant"
+            for index, argument in enumerate(arguments)
+        )
     )
 
 
-def start() -> None:
+def staging_process_pids() -> list[int]:
+    """Find Home Assistant processes that use the staging config directory."""
+    try:
+        entries = tuple(PROC_ROOT.iterdir())
+    except OSError as exc:
+        raise RuntimeError(f"cannot inspect process table {PROC_ROOT}: {exc}") from exc
+    pids = [
+        int(entry.name)
+        for entry in entries
+        if entry.name.isdecimal() and _matches_staging_process(int(entry.name))
+    ]
+    return sorted(pids)
+
+
+def managed_staging_pid() -> int | None:
+    """Return the PID-file process only when it still matches the staging config."""
+    try:
+        pid = int(PID_PATH.read_text(encoding="ascii"))
+    except OSError, ValueError:
+        return None
+    return pid if _matches_staging_process(pid) else None
+
+
+def process_running() -> bool:
+    return bool(staging_process_pids())
+
+
+def start(*, allow_peblar_device_config_patch: bool = False) -> None:
+    core_root, python = validate_staging_runtime()
     state = read_state()
     validate(state)
     if process_running():
-        pid = PID_PATH.read_text(encoding="ascii").strip()
+        pid = managed_staging_pid()
+        if pid is None:
+            raise RuntimeError(
+                "an untracked Home Assistant process uses the staging config; "
+                "refusing to start a second instance"
+            )
         print(f"already_running_pid={pid}")
         print("url=http://localhost:8123")
         return
+    entries = load_entries().get("data", {}).get("entries", [])
+    validate_peblar_startup_safety(
+        entries, allow_device_config_patch=allow_peblar_device_config_patch
+    )
     PID_PATH.unlink(missing_ok=True)
     STAGING_ROOT.mkdir(parents=True, exist_ok=True)
     log = LOG_PATH.open("a", encoding="utf-8")
     process = subprocess.Popen(
         [
-            sys.executable,
+            str(python),
             "-u",
             "-m",
             "homeassistant",
@@ -509,7 +733,7 @@ def start() -> None:
             "--skip-pip",
             "--log-no-color",
         ],
-        cwd=REPO_ROOT,
+        cwd=core_root,
         env={
             **os.environ,
             "PYTHONUNBUFFERED": "1",
@@ -521,38 +745,81 @@ def start() -> None:
     PID_PATH.write_text(f"{process.pid}\n", encoding="ascii")
     print(f"pid={process.pid}")
     print("url=http://localhost:8123")
-    print("growatt_actuator_controls=enabled")
+    print(f"ha_core_version={STAGING_CORE_VERSION}")
+    print("growatt_actuator_controls=disabled")
+    print("control_automations=disabled_by_default")
+    print(
+        "peblar_device_config_patch=approved"
+        if allow_peblar_device_config_patch
+        else "peblar_device_config_patch=not_authorized"
+    )
     print(f"log={LOG_PATH}")
 
 
-def stop() -> None:
-    pid: int | None = None
-    if PID_PATH.exists():
-        try:
-            pid = int(PID_PATH.read_text(encoding="ascii"))
-        except (OSError, ValueError) as exc:
-            print(f"removing invalid staging pid file: {exc}")
-        else:
-            if process_running():
-                os.kill(pid, signal.SIGTERM)
-                print(f"stopping pid={pid}")
-            else:
-                print(f"removing stale staging pid file for pid={pid}")
-            for _ in range(30):
-                if not process_running():
-                    break
-                time.sleep(1)
+def stop(*, expected_pid: int | None = None) -> None:
+    pids = staging_process_pids()
+    try:
+        pid = int(PID_PATH.read_text(encoding="ascii"))
+    except OSError, ValueError:
+        pid = None
+
+    if expected_pid is not None:
+        if pid is not None and pid != expected_pid and _matches_staging_process(pid):
+            raise RuntimeError(
+                f"PID file points to {pid}, not requested staging pid={expected_pid}"
+            )
+        if pids != [expected_pid]:
+            raise RuntimeError(
+                f"requested pid={expected_pid} does not uniquely match staging "
+                f"processes {pids}"
+            )
+        pid = expected_pid
+
+    if pids and (pid is None or pid not in pids):
+        raise RuntimeError(
+            f"untracked Home Assistant process(es) use the staging config: {pids}; "
+            "refusing to stop or remove the PID file"
+        )
+    if pid is not None and pid in pids:
+        os.kill(pid, signal.SIGTERM)
+        print(f"stopping pid={pid}")
+        for _ in range(30):
+            if not _matches_staging_process(pid):
+                break
+            time.sleep(1)
+        if _matches_staging_process(pid):
+            raise RuntimeError(
+                f"staging Home Assistant pid={pid} did not stop; PID file preserved"
+            )
+    elif PID_PATH.exists():
+        print("removing stale staging PID file")
     else:
         print("staging Home Assistant is not running")
-    PID_PATH.unlink(missing_ok=True)
+    if PID_PATH.exists():
+        PID_PATH.unlink()
     write_state(read_state())
 
 
-def restart() -> None:
+def restart(
+    *,
+    expected_pid: int | None = None,
+    allow_peblar_device_config_patch: bool = False,
+) -> None:
     """Restart staging without changing its persistent configuration."""
 
-    stop()
-    start()
+    if not process_running():
+        if expected_pid is not None:
+            raise RuntimeError(f"expected staging pid={expected_pid} is not running")
+        start(allow_peblar_device_config_patch=allow_peblar_device_config_patch)
+        return
+    validate_staging_runtime()
+    validate(read_state())
+    entries = load_entries().get("data", {}).get("entries", [])
+    validate_peblar_startup_safety(
+        entries, allow_device_config_patch=allow_peblar_device_config_patch
+    )
+    stop(expected_pid=expected_pid)
+    start(allow_peblar_device_config_patch=allow_peblar_device_config_patch)
 
 
 def reset_recorder() -> None:
@@ -572,11 +839,27 @@ def reset_recorder() -> None:
 
 
 def status() -> None:
-    state = read_state()
-    validate(state)
+    pids = staging_process_pids()
+    managed_pid = managed_staging_pid()
+    state: dict[str, Any] = {}
+    validation_error = None
+    try:
+        state = read_state()
+        validate(state)
+    except (AttributeError, OSError, RuntimeError, TypeError, ValueError) as exc:
+        validation_error = f"{type(exc).__name__}: {exc}"
     print(
         json.dumps(
-            {**state, "running": process_running(), "url": "http://localhost:8123"},
+            {
+                **state,
+                "running": bool(pids),
+                "managed": managed_pid is not None,
+                "managed_pid": managed_pid,
+                "detected_pids": pids,
+                "config_valid": validation_error is None,
+                "validation_error": validation_error,
+                "url": "http://localhost:8123",
+            },
             indent=2,
         )
     )
@@ -589,9 +872,29 @@ def parser() -> argparse.ArgumentParser:
         "sync", help="copy a production snapshot into persistent staging"
     )
     sync_parser.add_argument("source", type=Path)
-    sub.add_parser("start")
-    sub.add_parser("stop")
-    sub.add_parser("restart")
+    start_parser = sub.add_parser("start")
+    start_parser.add_argument(
+        "--allow-peblar-device-config-patch",
+        action="store_true",
+        help="authorize Peblar setup to change charger API/access configuration",
+    )
+    stop_parser = sub.add_parser("stop")
+    stop_parser.add_argument(
+        "--expected-pid",
+        type=int,
+        help="stop this exact otherwise-unmanaged staging HA process",
+    )
+    restart_parser = sub.add_parser("restart")
+    restart_parser.add_argument(
+        "--expected-pid",
+        type=int,
+        help="stop this exact otherwise-unmanaged staging HA process",
+    )
+    restart_parser.add_argument(
+        "--allow-peblar-device-config-patch",
+        action="store_true",
+        help="authorize Peblar setup to change charger API/access configuration",
+    )
     sub.add_parser("status")
     sub.add_parser("reset-recorder")
     return ap
@@ -603,11 +906,18 @@ def main() -> int:
         if args.command == "sync":
             sync(args.source)
         elif args.command == "start":
-            start()
+            start(
+                allow_peblar_device_config_patch=(args.allow_peblar_device_config_patch)
+            )
         elif args.command == "stop":
-            stop()
+            stop(expected_pid=args.expected_pid)
         elif args.command == "restart":
-            restart()
+            restart(
+                expected_pid=args.expected_pid,
+                allow_peblar_device_config_patch=(
+                    args.allow_peblar_device_config_patch
+                ),
+            )
         elif args.command == "status":
             status()
         elif args.command == "reset-recorder":
