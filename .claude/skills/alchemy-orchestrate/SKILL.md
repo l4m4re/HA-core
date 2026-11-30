@@ -31,7 +31,8 @@ dispatch: `SKIP`, `DIRECT`, `ADAPTIVE`, and `FULL` mean what they meant.
 > 4. **Contracts precede dependents.** Architecture decisions and interface
 >    contracts are accepted before the work that consumes them starts.
 > 5. **Every bound is explicit.** Delegation depth 1, a concurrency cap, a
->    retry budget, and a rework budget; reaching a bound escalates.
+>    turn and tool-call budget per package, a retry budget, and a rework
+>    budget; reaching a bound escalates.
 > 6. **Humans own irreversible and outward actions.** Merge, deploy,
 >    destructive commands, protected paths, and accepted risk need a human.
 
@@ -60,12 +61,12 @@ names:
 | Mode | Select when |
 |:--|:--|
 | `single-agent` | No two write packages are independent, no package needs an independent reviewer, or coordination would cost more than the parallel time saved |
-| `multi-agent` | At least two write packages have no dependency path and disjoint write sets, or a high-risk package needs a reviewer that did not write it |
+| `multi-agent` | At least two write or analyze packages have no dependency path and disjoint scopes, or a high-risk package needs a reviewer that did not write it |
 
 | Strategy | Use |
 |:--|:--|
 | `sequential` | Packages form one chain; extra agents only review |
-| `dependency-aware` | Waves of independent packages after their contracts |
+| `dependency-aware` | Ready packages after their contracts; waves when streaming is unsafe |
 | `parallel-review` | One writer; several read-only reviewers with different lenses |
 
 Emit the execution block before any delegation:
@@ -92,7 +93,7 @@ busy to justify them.
 | Lead | Plan, schedule, integration, gate, report; always exactly one | Integration merges, plan and ledger state | `alchemy`, this skill, `requirements-traceability` |
 | Architecture | Design, placement, complexity, enforcement decisions; interface contracts | Nothing; returns decisions | A, L, C, E skills |
 | Engineering | Implementation of one package inside its write set | Its write set only | stack skills, `test-strategy` |
-| Verification | Independent review of diffs, tests, and evidence; re-runs checks | Nothing | `test-strategy`, `defect-shift-left`, review lenses |
+| Verification | Independent review of diffs, tests, and recorded evidence | Nothing | `test-strategy`, `defect-shift-left`, review lenses |
 | Optimization | Flow and constraint analysis on a measured baseline | Nothing | `system-optimization` |
 | Security | Threat and secret review of a package; a verification lens | Nothing | project security skills |
 | Scientific validation | Statistical or numerical logic and its evidence; a verification lens | Nothing | project domain skills |
@@ -106,10 +107,7 @@ skills are `per-subject` and the write sets are disjoint, and serialize every
 package that touches an `exclusive` file. The fewest agents that cover the
 packages win; one agent may hold several capabilities.
 
-Rules the plan check enforces: every package names its skills; a verifier
-never reviews a package it owns and waits for every package it reviews; a
-package asks for no permission its envelope lacks. The hand-off check rejects a
-read-only package that returns changed files. Agents load their skills from
+Agents load their skills from
 the library, never from text pasted into their prompt (judgment, reviewed from
 the runtime transcript).
 
@@ -123,53 +121,72 @@ the runtime transcript).
    permissions, budget. A package consuming a contract depends on the package
    producing it.
 3. **Check the plan.** Run `python <skill>/scripts/check_orchestration.py plan
-   <plan.json> --profile alchemy-workspace.json --root .`. It rejects a work
-   tree that is not clean at the plan's base, cycles, write overlap between
-   concurrent packages, missing contract order, self-review,
-   unreviewed high-risk writes, recursive delegation, a cap above the profile,
-   protected paths without human approval, and any merge policy other than
-   human approval. It prints waves and the derived mode. For a run that
-   proceeds unattended, also run `check_orchestration.py preflight
-   <preflight.json> --plan <plan.json>` per
-   [references/autonomy-preflight.md](references/autonomy-preflight.md); the
-   first wave starts only on `PASS`.
+   <plan.json> --profile alchemy-workspace.json --root .`; its codes are in
+   [references/check-codes.md](references/check-codes.md). It prints
+   waves and the derived mode; a `mode_override`
+   it prints needs its reason on the execution block. Spawning a package
+   agent without a passing plan check is a skipped check: report it. For a run that
+   proceeds unattended, set `execution.unattended`, give every package its
+   `needs`, and run `check_orchestration.py preflight <preflight.json> --plan
+   <plan.json>` per
+   [references/autonomy-preflight.md](references/autonomy-preflight.md): it
+   fails a need no entry covers and a record bound to another plan revision.
+   The first wave starts only on `PASS`; an amended plan needs a new one.
 4. **Approve when consequential.** Ask the human before executing a plan that
    crosses a subsystem boundary, writes a protected path, or exceeds the
-   profile's agent budget. Show packages, owners, and write sets.
-5. **Spawn sub-agents by wave.** This step is the explicit instruction to
-   delegate: spawn one sub-agent per package through the runtime's agent tool,
-   using the agent definition named after its plan envelope
-   (`alchemy-analyst` or `alchemy-implementer`), and pass the package record,
-   its skill names, and the hand-off format. Spawn a wave's packages together
-   and wait for all of them before ending your turn; contract packages go
-   first. Each writer starts
-   from the plan's base or an integrated head, works in an isolated workspace
-   when the runtime provides one, and touches only its write set. Delegated
-   agents never delegate. When the runtime cannot spawn agents, re-plan as
-   `single-agent` and report the limitation: a plan nobody was delegated is
-   not a multi-agent run.
-6. **Receive hand-offs.** Each package ends its reply with its hand-off as
-   one JSON block. Save it unedited under `state_dir` and, before anyone
-   changes the workspace, run `check_orchestration.py handoff <handoff.json>
-   --plan <plan.json> --root <workspace>`. `ACCEPT` continues; `REJECT`,
-   `STALE`, `RETRY`, and `ESCALATE` follow
-   [references/governance.md](references/governance.md) §4.
-7. **Integrate.** The lead merges accepted packages in wave order, resolves
-   conflicts by serializing, runs the profile's verification commands on the
-   integrated head, and records that head in the plan's `base.integrated` so
-   the next wave may start from it.
+   profile's agent budget. Show packages, owners, and write sets; a blanket
+   "fix it all" approves no protected path the human has not seen.
+5. **Spawn ready packages.** Run governance §4 `begin` before spawning. Delegate
+   one agent per package through the runtime with its envelope, package, skills,
+   budget, hand-off format ([references/handoff.md](references/handoff.md)), and
+   relevant tool constraints. Use `plan --completed <id> --running <id>` per
+   [references/contracts.md](references/contracts.md) after acceptance and
+   integration. Stream only with per-agent completion events and immutable
+   in-flight inputs; otherwise use printed waves. Contracts go first. Keep the
+   lead active through every hand-off. Writers start from the plan base or an
+   integrated head, use an isolated workspace when available, and touch only
+   their write set. Delegated agents never delegate. If the runtime cannot
+   spawn, re-plan `single-agent` and report the limitation.
+6. **Receive hand-offs.** Save each closing JSON hand-off unedited under
+   `state_dir` from the agent reply or `scripts/extract_handoff.py` transcript,
+   never from a runtime output file. Before workspace changes, run
+   `check_orchestration.py handoff <handoff.json> --plan <plan.json> --root
+   <workspace>`, then read changed files against the claims: the check proves
+   digests, not meaning. On `ACCEPT`, register the worktree before integration
+   per governance §4. Without a path, require verified ownership metadata and
+   a unique accepted-head match.
+   Preserve and report `not_found`, `ambiguous`, or `uncertain`
+   results. `REJECT`, `STALE`, `RETRY`, and `ESCALATE` follow governance §4.
+7. **Integrate.** Merge accepted packages in dependency order; serialize
+   conflicts. Record plan criteria and profile verification commands on the
+   integrated head with `scripts/record_evidence.py` (no selection flag, or
+   `--criterion` per command criterion), then add that head to `base.integrated`
+   before dependents start. Immediately after integration and verification
+   pass, run governance §4 `complete` for every registered worktree; report
+   retained paths and continue without a cleanup prompt.
 8. **Verify independently.** Verifiers read the requirements, the integrated
-   diff, and the tests, and re-run checks. A hand-off summary is a claim to
-   test, never evidence.
-9. **Correct, bounded.** Route each blocking finding to the package owner. At
-   most `max_rework_cycles` per package; then escalate with both positions.
-10. **Gate.** Record criteria, evidence, findings, and disputes in the ledger;
+   diff, the tests, and those evidence logs, and cite the records; they run a
+   command only where no record covers a criterion or to test a suspected
+   finding. A hand-off summary is a claim to test, never evidence.
+9. **Correct, bounded.** Before anybody edits, add a plan amendment (yours
+   too) and re-run the plan check with `--approved`.
+   A cycle answers a blocking or major finding; minor ones stay open. Give the reviewer that head, the correction diff, findings, and current
+   evidence; its re-review covers only the change since the last reviewed head.
+   At most `max_rework_cycles` per origin chain; then escalate. Never raise a
+   bound yourself: an unanswered question is no
+   answer. On `NOT_CONVERGING`, stop patching that work and propose a
+   replanning package; independent work continues.
+10. **Gate.** Record criteria, evidence, findings, disputes, and each
+    package's usage as the runtime reported it in the ledger;
     run `check_orchestration.py gate <ledger.json> --plan <plan.json>
-    --profile alchemy-workspace.json --root .`, which also confirms the
+    --approved <digest> --profile alchemy-workspace.json --root .`, with
+    `--review` for every saved hand-off and reviewer output, plus `--preflight
+    <preflight.json>` for an unattended plan, which confirms the
     ledger's head is the repository's committed, clean head. Only `PASS`
     continues.
 11. **Report and stop at the merge boundary.** Prepare the pull request with
-    the gate's verified and unverified lists. Push, open, merge, and deploy
+    the gate's verified and unverified lists; a pull request ships a gated
+    head, so split work gates each pull request's head. Push, open, merge, and deploy
     only as the profile's approval policy and the human allow.
 
 Single-agent runs keep steps 1, 7, 10, and 11: the same plan file with one
@@ -205,7 +222,7 @@ result:
 Gate:        PASS | FAIL | ESCALATE | Not run + reason
 Verified:    <criterion IDs with evidence IDs>
 Unverified:  <criterion IDs deferred by the human, or None>
-Open:        <findings, disputes, and blockers, or None>
+Open:        <findings, disputes, blockers, over_budget packages, or None>
 Merge:       human approval required
 ```
 
@@ -217,7 +234,7 @@ and limitations. It links decisions and evidence; it does not restate them.
 ## 7. Discipline
 
 - Never report a gate, hand-off, or plan verdict whose check did not run; say
-  `Not run` and why.
+  `Not run` and why on its line, whatever reading predicts.
 - Never weaken a check, an acceptance criterion, or a test to reach `PASS`.
 - A bound reached is a result to report, not a reason to retry silently.
 - When the same orchestration failure recurs, route it to

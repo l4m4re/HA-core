@@ -1,8 +1,10 @@
 # alchemy-orchestrate runtime adapters
 
 These files connect [alchemy-orchestrate](../SKILL.md) to three runtimes. They
-carry no methodology. Packages, hand-offs, ledgers, and check codes are defined
-in [contracts.md](../references/contracts.md). Authority, recovery, and
+carry no methodology. Packages, ledgers, and profiles are defined in
+[contracts.md](../references/contracts.md), hand-offs in
+[handoff.md](../references/handoff.md), and check codes in
+[check-codes.md](../references/check-codes.md). Authority, recovery, and
 permissions are defined in [governance.md](../references/governance.md). Agent
 descriptions and instructions are rendered at install time from the
 `envelopes` of `alchemy-workspace.json`, so the profile stays their only
@@ -25,7 +27,8 @@ key. The installer prints one line per file:
   content. It is not touched, and the rendered version is written beside it.
 
 It also writes `alchemy-workspace.json` from the defaults when the root has
-none. It writes `<state_dir>/.gitignore` containing `*`, so run records are
+none. Its `repository.verification` is empty, so the gate requires no
+project command until you list the ones every integrated head must pass. It writes `<state_dir>/.gitignore` containing `*`, so run records are
 never committed and your own `.gitignore` is left alone. A second run reports
 `unchanged` for every file. Exit 0, or 2 on bad arguments or an unusable
 profile. The profile is unusable if `execution.max_parallel_agents` is not a
@@ -36,6 +39,28 @@ resolve strictly inside the project by both Windows and POSIX rules. It is
 refused when empty, `.`, absolute, rooted, UNC, drive-prefixed (`C:\x`,
 `D:x`), or when it contains `..` or `:`. The `alchemy-check` action applies
 the same state_dir rule.
+
+## Uninstall
+
+```text
+python <skills>/alchemy-orchestrate/scripts/init_workspace.py --uninstall --runtime claude-code|codex|unstoppable|all [--root <project>] [--profile <file>] [--dry-run]
+```
+
+It removes each file an install would write, and its `.l-gevity` sibling,
+while the file is identical to its rendering now, line endings ignored. The
+rendering uses the same profile an install would. It prints one line per file
+it finds:
+
+- `removed`: the file was unedited and is gone.
+- `kept (edited since install; ...)`: the file differs, so it stays.
+- `kept (project profile differs from the defaults)`: `alchemy-workspace.json`
+  holds your settings, so it stays.
+- `kept (holds run records)`: the state directory holds more than its
+  `.gitignore`.
+
+Directories left empty are removed. The project uninstaller
+(`.install/uninstall.sh` or `.install/uninstall.ps1`) runs this step before it
+removes the skills.
 
 ## Execution categories
 
@@ -64,10 +89,37 @@ and the plan check fails a multi-agent plan under `off` with `MODE_MISMATCH`.
 | Least-privilege envelope enforcement | The analyst gets `tools` without Edit, Write, or NotebookEdit, and `disallowedTools: Edit, Write, NotebookEdit, Agent`. Instruction-level only for shell writes (limitation: Bash stays available for running tests). The hand-off check's `SCOPE_VIOLATION` is the enforcement. | Instruction-level only (limitation: `sandbox_mode` and `approval_policy` cannot be set per agent, so every agent inherits the parent session's). `SCOPE_VIOLATION` is the enforcement. | `permission_preset` per step: `read_only` for planning and review, `dangerous_all` for the lead's execute, ledger, and correction steps. Sub-agents launched inside a step follow that harness's column. |
 | Delegation-depth bound | `CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH=1` in `.claude/settings.json`, plus `Agent` in both agents' `disallowedTools`. | Instruction-level only (limitation: Codex's prompt tells agents that children can spawn their own sub-agents, and no depth key is documented). The plan check's `DELEGATION` code is the enforcement. | Fixed by the job graph. Inside a step, the harness's column applies. |
 | Concurrency cap | `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS` = `execution.max_parallel_agents`. | `[agents] max_concurrent_threads_per_session` = `execution.max_parallel_agents`. Verified in a trusted project: a value of n gives n+1 slots including the lead, matching the profile's "lead excluded". | The review matrix uses `max_parallel: 2`. Inside a step, the harness's column applies. |
-| Workspace isolation | `alchemy-implementer` sets `isolation: worktree`. `worktree.baseRef: head` makes that worktree branch from the lead's current HEAD instead of the default branch. Committed state only. | None (limitation: Codex's prompt states that all agents share one working directory, and edits are visible at once). Disjoint write sets from the plan check are the only guard. | The pipeline runs in the worktree or directory it is dispatched in (`scope: [directory, worktree]`); dispatch it from an Unstoppable worktree for isolation. Sub-agents follow the harness's column. |
-| Cross-provider review | Not native | Not native | The pipeline's `review` matrix runs `reviewer_claude` and `reviewer_codex`. The review track `alchemy-independent-review.md` adds `claude-opus-5` and `gpt-6.1-sol` to the bundled Code Review (Multi-Provider) pipeline. Verified: its `discover-review-tracks` action emits two reviewers from the track. |
+| Package budget | `maxTurns` in each agent's frontmatter = `envelopes.<name>.budget.max_turns`; the runtime returns the agent's output marked partial at the limit. No tool-call cap exists, so `max_tool_calls` is instruction-level; the gate's `usage.over_budget` names a package that spent more, from the counts the lead records. | Instruction-level only: no custom-agent key caps turns, tool calls, or runtime. The plan check's `BUDGET_EXCEEDS` keeps package budgets within the ceiling. | Inside a step, the harness's column applies. |
+| Hand-off source | The `Agent` tool result, or for a background agent the `<result>` of its task notification, holds the whole final reply. The `tasks/<agent-id>.output` file the notification names can be 0 bytes (observed on Windows), so never read the hand-off from it. When the reply in context is cut short, the full transcript is `~/.claude/projects/<encoded-cwd>/<session-id>/subagents/agent-<agent-id>.jsonl`. `scripts/extract_handoff.py <transcript> --out <run directory>/handoffs/<package id>.json` copies the hand-off from its last assistant message byte for byte, so the lead never retypes it. Run on 71 recorded transcripts that mention the schema, it copied 57 hand-offs and refused the 14 final replies without exactly one block that parses. | Not verified: take it from the reply the agent tool returned, never from a log file. | The lead saves each package's last hand-off as `<run directory>/handoffs/<package id>.json`; inside a step, the harness's column applies. |
+| Workspace isolation | `alchemy-implementer` sets `isolation: worktree`. `worktree.baseRef: head` makes that worktree branch from the lead's current HEAD instead of the default branch. Committed state only. | Custom agents default to the shared workspace, so disjoint write sets from the plan check are the guard. A path is required unless the Codex worktree has valid `codex-thread.json` metadata. | The pipeline runs in the worktree or directory it is dispatched in (`scope: [directory, worktree]`); dispatch it from an Unstoppable worktree for isolation. Sub-agents follow the harness's column. |
+| Worktree lifecycle | After an accepted hand-off, the lead registers the reported path; after integration and verification, `complete` removes it when all safety checks pass. No cleanup prompt is used. | The lead keeps `agent_id` from the Codex `spawn_agent` result and supplies it for every Codex worktree, with or without `worktree_path`. Registration requires valid `codex-thread.json.ownerThreadId` matching that ID, the accepted HEAD, and a new commit over the integration baseline. Matching HEAD or a Codex marker alone does not establish package ownership. Other runtimes must report the path. Unsafe or ambiguous worktrees remain untouched and are reported. | The pipeline worktree belongs to the caller/runtime and is outside Alchemy cleanup. Temporary package worktrees returned by a sub-agent use the same registration and cleanup checks. |
+| Cross-provider review | Not native | Not native | The pipeline's `review` matrix runs `reviewer_codex`; `reviewer_claude` runs only when the `additional_review` input names a distinct risk. The review track `alchemy-independent-review.md` adds `claude-opus-5` and `gpt-6.1-sol` to the bundled Code Review (Multi-Provider) pipeline. Verified: its `discover-review-tracks` action emits two reviewers from the track. |
 | Human approval checkpoints | `permissions.ask` covers `git push`, `gh pr create`, and `git clean`. `permissions.deny` covers merge, force-push, `reset --hard`, and `branch -D`. | Instruction-level only (limitation: no per-command rule is rendered; the session's approval policy applies). | `builtin/request-input` at `approve_plan`, `approve_pr`, and `escalate` |
 | PR creation | `gh pr create` asks first; `gh pr merge` is denied. | Instruction-level only: the implementer envelope forbids push and pull requests. | `builtin/github-create-pr`, only after `approve_pr`. It pushes the branch itself and refuses uncommitted changes (read from the bundled action). Nothing merges. |
+
+The shared `scripts/worktree_lifecycle.py` records a run baseline and one
+sidecar per accepted package worktree under the run's ignored `state_dir`.
+`recover` is read-only. The lead registers every accepted package worktree,
+using the hand-off path when present or, for Codex, the `agent_id` from that
+package's `spawn_agent` result. Codex registration always requires valid
+version-1 `codex-thread.json` metadata whose `ownerThreadId` equals that ID;
+when the path is omitted, it also requires a unique accepted-head match and a
+new commit over the integration baseline. The lead captures the ID at
+dispatch; workers need not add optional hand-off metadata. Other runtimes must
+report the path. For any Codex hand-off, run:
+
+```text
+python <skills>/alchemy-orchestrate/scripts/worktree_lifecycle.py --root <workspace> register --run-dir <state_dir>/<run id> --package <id> --attempt <n> --origin codex --thread-id <spawn_agent.agent_id> [--path <worktree_path>] --expected-head <head_commit>
+```
+
+The recorded Git identity includes the Codex thread marker; if it changes,
+cleanup preserves the worktree. After integration and verification,
+`complete` uses plain `git worktree remove` only if path, Git identity, branch,
+HEAD, clean status, and commit ancestry still match. It never asks for cleanup
+approval, removes a branch, or uses `--force`. Ambiguous, user-managed, dirty
+(including ignored files), unintegrated, or otherwise unsafe worktrees remain
+in place and are reported.
+Build environments outside a registered package worktree remain project-owned.
 
 ## Installed files
 
@@ -80,52 +132,112 @@ and the plan check fails a multi-agent plan under `off` with `MODE_MISMATCH`.
 | `.claude/settings.json` | Depth 1, the concurrency cap, `worktree.baseRef: head`, and the ask, deny, and allow rules |
 | `.codex/agents/alchemy-analyst.toml`, `alchemy-implementer.toml` | The same two envelopes as Codex custom agents |
 | `.codex/config.toml` | The concurrency cap, plus `[features] multi_agent = false` under `off` |
-| `.unstoppable-code/actions/alchemy-check/` | Runs `check_orchestration.py` from the skills tree in `plan`, `handoff` (one file or a directory), or `gate` mode. Keeps the JSON report and outputs `verdict`, `summary`, and `report_file`. Fails unless the verdict is PASS or ACCEPT; `enforce: 'false'` only reports. It can extract the plan from a structured-output file (`plan_field`). `integrated` adds wave heads to the checked copy's `base.integrated`. `digests: 'false'` checks hand-offs structurally, without `--root`. In plan mode it can also require the plan's base (`expect_base`) and publish the plan to `<state_dir>/<run id>/plan.json` (`publish`). Commit prefixes match only when both sides have at least 7 hex characters. |
+| `.unstoppable-code/actions/alchemy-check/` | In `route` mode, validates the planning result before anything is published: a `SKIP` or `DIRECT` dispatch, or a stopped route, must carry no plan, and, against the `capabilities` probe's result, a plan must be `single-agent` with every package owned by `lead` when the execute step's runtime has no native spawn and completion tools; it outputs `path` (`local`, `planned`, or `stop`) and `dispatch`. Otherwise runs `check_orchestration.py` from the skills tree in `plan`, `preflight`, `handoff` (one file or a directory), or `gate` mode. Keeps the JSON report and outputs `verdict`, `summary`, and `report_file`. Fails unless the verdict is PASS or ACCEPT; `enforce: 'false'` only reports. It can extract the plan from a structured-output file (`plan_field`). `integrated` adds wave heads to the checked copy's `base.integrated`. `digests: 'false'` checks hand-offs structurally, without `--root`. In plan mode it can also require the plan's base (`expect_base`) and its `execution.unattended` (`expect_unattended`), and publish the plan to `<state_dir>/<run id>/plan.json` (`publish`), and it outputs `unattended` and the `plan_digest` a preflight record binds to. Preflight mode checks the record with `--root` at the repository root, so the repository must still be at the plan base. In gate mode, `preflight` names the preflight record, passed when the file exists; a gate on an unattended plan without a passing one fails. `approved`, the approved digest, passes `--approved`; a plan with amendments, and a gate with an extension or recorded rework, fail without it. `revision`, a `plan_digest` an earlier check output, and in gate mode `review`, the reviewer's own output, pass `--revision` and `--review`. Commit prefixes match only when both sides have at least 7 hex characters. |
 | `.unstoppable-code/actions/alchemy-snapshot/` | Outputs the head commit. Given a base, it writes the diff from that base to the working tree for reviewers that cannot run git. `require_clean` fails on uncommitted changes. |
 | `.unstoppable-code/pipelines/alchemy-multi-agent.yaml` | The preconfigured workflow below |
 | `.unstoppable-code/review-tracks/alchemy-independent-review.md` | Cross-provider review track for the bundled multi-provider review pipeline |
 
 ## The pipeline
 
-Dispatch it with an `objective`. The `lead`, `reviewer_claude`, and
+Dispatch it with an `objective`, and optionally `additional_review`, a
+distinct risk that justifies a second provider's review. The `lead`, `reviewer_claude`, and
 `reviewer_codex` model aliases can be retargeted. The jobs run in this order:
 
 1. `start` records the head.
-2. `plan` runs read-only. It routes with the `alchemy` skill and writes an
-   `alchemy-plan/1` record as structured output.
+2. `plan` runs read-only and routes with the `alchemy` skill. Only
+   `ADAPTIVE` and `FULL` load orchestration and write an `alchemy-plan/1`
+   record. In parallel, `capabilities` asks an agent with the execute step's
+   model and permissions which native spawn, completion, and isolation tools
+   it has; the read-only planning step cannot see them. `route_check` checks the plan against that probe, so a delegated plan the
+   runtime cannot run fails before approval, and selects a path: `local` runs the
+   `SKIP` or `DIRECT` route in one agent and stops without a pull request,
+   `stop` ends the run, and `planned` continues below.
 3. `plan_check` extracts and checks the plan, requires its base to be the
    recorded head, and publishes it to the run directory.
-4. `approve_plan` asks the human: continue or stop.
-5. `execute` has the lead run the packages through native sub-agents. It saves
+4. `approve_plan` asks the human: `continue-attended` (the human watches
+   until the pull request approval), `continue-unattended`, or `stop`. The
+   human decides; any answer but `continue-attended` or `stop` counts as
+   unattended.
+5. When the human did not choose `continue-attended`, or the plan sets
+   `execution.unattended`, the run is unattended. `preflight` first checks
+   the plan with `expect_unattended: 'true'`: a plan that does not set
+   `execution.unattended` declares no needs to prove, so the step fails,
+   nothing is probed, and the run ends there. Otherwise the lead runs a
+   probe for every need the packages and the profile declare, at the base,
+   and writes `preflight.json` to the run directory, bound to the plan digest.
+   `preflight_check` checks it and fails on any verdict but `PASS`. An
+   attended run on a plan that is not unattended skips both jobs.
+6. `execute` runs only when the human chose `continue-attended` on a plan
+   that is not unattended, or the preflight verdict is `PASS`. It has the lead run the packages through native sub-agents. It saves
    each hand-off to `handoffs/<package>.json` and checks it on receipt, digests
    included. It integrates and commits the accepted packages, records each
    wave's head in the run plan's `base.integrated`, and returns those heads as
    `integrated_heads`.
-6. `handoff_check` re-checks every hand-off structurally and snapshots the
+7. `handoff_check` re-checks every hand-off structurally and snapshots the
    diff from the base. It passes the returned heads as `integrated` and does
    not check digests, because later waves legitimately change files that
-   earlier hand-offs relied on or changed. `rereview` repeats this check after
-   the correction pass, adding that pass's heads.
-7. `review` runs two read-only reviewers on different providers, in parallel.
-   They see the plan, the diff, and the test commands, not the hand-offs.
-8. `consolidate` has the lead re-run the checks and build `ledger.json`.
-9. `gate` runs the ledger through the gate check.
-10. On `FAIL`, one bounded correction pass follows: `correct`, then
-    `rereview` with one reviewer, then `reconsolidate`, then `regate`.
-11. `escalate` follows `ESCALATE`, a failed correction, a failed re-gate, or
-    an execution that did not integrate. It asks the human, re-runs the gate,
-    and ends the run failed unless the gate now passes.
-12. After a `PASS`, `approve_pr` re-runs the gate and asks the human: open a
-    pull request or stop. `create_pr` then opens it.
+   earlier hand-offs relied on or changed. Each correction pass repeats this
+   check, adding that pass's heads and the run plan's amendments.
+8. `review` runs one read-only integration reviewer, and a second provider in
+   parallel only when `additional_review` names a distinct risk. It covers
+   integration and criteria no package review covered, and never replaces a
+   required package review. Reviewers see the plan, the diff, the test commands, and the evidence logs at
+   head, not the hand-offs; they cite the logs instead of re-running them.
+9. `consolidate` has the lead build `ledger.json` from the evidence records
+   `execute` wrote with `record_evidence.py`.
+10. `gate` runs the ledger through the gate check, with the run's
+    `preflight.json` when it exists, so unattended work without a passing
+    preflight bound to the plan cannot pass (`PREFLIGHT_REQUIRED`). It is
+    given the approved digest (`approved`) and the repository (`repository`),
+    so the rework bound is the one committed at the plan base, and it outputs
+    `correction_passes`: that bound, or an authorized extension's ceiling,
+    minus the most cycles any origin chain has taken.
+11. On `FAIL` with passes left, the `correction` job loops, at most
+    `correction_passes` times (`max_iterations`). Each pass runs, in order:
+    `amend`, where the lead appends one amendment per origin chain to the run
+    plan and changes no code; `amend_check`, the plan check on the amended plan
+    against the approved digest, which fails the job before anybody edits, so
+    an amendment that broadens scope stops the run for a revision the human
+    approves; `correct`, which carries out the new amendments by their owners;
+    the structural hand-off check and a snapshot; `review` by one read-only
+    reviewer, who records convergence links; `reconsolidate`; and `regate`,
+    the gate check, given the revision `amend_check` accepted (`revision`) and
+    the reviewer's own output (`review`), so deleted amendments and dropped
+    links fail it. `escalate` and `approve_pr` gate against the last pass's
+    revision.
+    `loop` restarts the job only when that gate says `FAIL` and passes are
+    left. `ESCALATE` (`REWORK_LIMIT`, `NOT_CONVERGING`) ends the loop.
+12. `escalate` follows `ESCALATE`, a `FAIL` with no passes left, a failed or
+    blocked correction pass, a last re-gate that did not pass, or an
+    execution that did not integrate. It asks the human, re-runs the gate,
+    and ends the run failed unless the gate now passes. Its answer records no
+    extension: a raised bound is a new approved plan.
+13. After a `PASS`, `approve_pr` re-runs the gate and asks the human: open a
+    pull request or stop. `create_pr` then opens it. The summaries shown at
+    `approve_plan` and `approve_pr` list every authorization the check
+    honoured and the rework extension's ceiling, conditions, and reference.
 
 Every check after planning re-extracts the plan from the planning step's own
 output, not from the copy the agents read, and adds the returned
-`integrated_heads` (execute and correction) as `base.integrated`. A job output
+`integrated_heads` as `base.integrated`. With `run_plan` it also adds the
+run plan's `amendments` and `base.integrated`; nothing else is read from the
+copy the agents write, so the approved part stays the planning step's. A job output
 the run never produced interpolates as an empty string, and `join()` turns the
 head list into one input; both rules were read from the CLI's expression
 evaluator. A job with its own `if:` runs
 whether or not the jobs it needs succeeded, so each such condition tests
 `needs.<job>.result`. This rule was read from the CLI's scheduler.
+
+Correction snapshots use `base_ledger` to read the previous ledger's `head_commit`
+and emit only the correction delta plus its resolved `base_commit`. Missing,
+invalid, or non-ancestor review heads fail the action; initial review still
+uses the full plan-base diff. The ledger stays at the reviewed head until the
+correction's review finishes.
+
+Dependency-ready scheduling uses the plan check's `ready` list and repeatable
+`--completed` / `--running` flags. Streaming requires immutable in-flight inputs
+and individual completion events; foreground batch calls keep wave barriers.
+The lead still waits for all agents before ending its turn.
 
 ## Limitations and cost
 
@@ -165,12 +277,21 @@ whether or not the jobs it needs succeeded, so each such condition tests
 - **Claude reviewers under `read_only` cannot run commands.** They judge the
   diff and the tests and list what they could not run. The lead re-runs the
   checks when it builds the ledger.
+- **One reviewer per correction pass.** The loop is one job, so its review
+  is a step, not a matrix over both providers as in `review`; the second
+  provider reviews only the planned work. The loop's bound is read from the
+  checked gate, not from the prompt.
 - **`pipelines validate` checks structure only.** It accepted a missing
-  project action, an unknown model alias, and a malformed `if:`. The pipeline
-  has been validated and its two actions run locally; the pipeline itself has
-  not been executed end to end.
+  project action, an unknown model alias, and a malformed `if:`. The pipeline's
+  structure was validated with the CLI and never run; its two actions run
+  locally, but the pipeline has not been executed end to end, and neither have
+  its preflight jobs or its correction loop. Whether a restarted job still sees
+  the outputs of its previous pass was not read from the runtime, so
+  amendments are bound within a pass (`revision`) and from the last pass to
+  the pull request gate, and the number of passes by `max_iterations`.
 - **One run costs several context loads.** A run takes a planning context, a
   lead execution context with one context per sub-agent, two reviewer
-  contexts, and a ledger context. The correction pass adds three more. Measure
+  contexts, and a ledger context. Each correction pass adds three more:
+  amend and correct for the lead, and one reviewer. Measure
   a run against the single-agent baseline as governance §6 describes before
   keeping the multi-agent mode.
