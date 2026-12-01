@@ -64,11 +64,9 @@ GROWATT_SOURCE = (
     / "custom_components"
     / "growatt_local"
 )
-GROWATT_MODBUS_SOURCE = (
-    Path("/workspaces/Growatt_ModbusTCP-ha-migration")
-    / "custom_components"
-    / "growatt_modbus"
-)
+GROWATT_MODBUS_REPOSITORY = Path("/workspaces/Growatt_ModbusTCP-ha-migration")
+GROWATT_MODBUS_COMMIT = "a8e52506e5d9262027f38f3f9c18cf0380019366"
+GROWATT_MODBUS_SOURCE = GROWATT_MODBUS_REPOSITORY / "custom_components" / "growatt_modbus"
 EMS_PROJECT_ROOT = REPO_ROOT / "external" / "home-energy-manager"
 EMS_CONTRACT_SOURCE = EMS_PROJECT_ROOT / "ems_contract"
 EMS_SHADOW_SOURCE = EMS_PROJECT_ROOT / "custom_components" / "ems_shadow"
@@ -176,6 +174,24 @@ def validate_staging_runtime() -> tuple[Path, Path]:
             f"staging requires Home Assistant {STAGING_CORE_VERSION}, found {version}"
         )
     return STAGING_CORE_ROOT, STAGING_PYTHON
+
+
+def validate_growatt_candidate() -> None:
+    """Require staging to load the reviewed Growatt integration commit."""
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(GROWATT_MODBUS_REPOSITORY), "rev-parse", "HEAD"],
+            capture_output=True,
+            check=True,
+            text=True,
+        )
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise RuntimeError("cannot verify the staged Growatt candidate commit") from exc
+    if result.stdout.strip() != GROWATT_MODBUS_COMMIT:
+        raise RuntimeError(
+            "staging Growatt source is not pinned to the reviewed candidate commit "
+            f"{GROWATT_MODBUS_COMMIT}"
+        )
 
 
 def require_staging_path(path: Path) -> None:
@@ -553,6 +569,7 @@ def sync(source: Path) -> None:
 def validate(state: dict[str, Any]) -> None:
     if not CONFIG_DIR.is_dir():
         raise RuntimeError(f"staging config does not exist: {CONFIG_DIR}")
+    validate_growatt_candidate()
     if CONFIG_DIR.resolve() == Path("/config").resolve():
         raise RuntimeError("staging config resolves to production /config")
     if "5020" in (CONFIG_DIR / "configuration.yaml").read_text(encoding="utf-8"):
