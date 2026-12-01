@@ -65,9 +65,7 @@ GROWATT_SOURCE = (
     / "growatt_local"
 )
 GROWATT_MODBUS_SOURCE = (
-    REPO_ROOT
-    / "external"
-    / "Growatt_ModbusTCP"
+    Path("/workspaces/Growatt_ModbusTCP-ha-migration")
     / "custom_components"
     / "growatt_modbus"
 )
