@@ -1,6 +1,7 @@
 """Tests for the staging Home Assistant launcher safety checks."""
 
 import json
+import os
 from pathlib import Path
 import subprocess
 from unittest.mock import Mock, call
@@ -322,6 +323,55 @@ def test_start_does_not_spawn_home_assistant_with_active_peblar(
     popen.assert_not_called()
     assert not pid_path.exists()
     assert not log_path.exists()
+
+
+def test_rotate_staging_log_bounds_archives(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Rotate only an oversized launcher log and retain recent archives."""
+    staging_root = tmp_path / ".staging"
+    staging_root.mkdir()
+    log_path = staging_root / "home-assistant.log"
+    archives = [
+        staging_root / f"home-assistant.log.20261202T00000{i}Z" for i in range(4)
+    ]
+    for archive in archives:
+        archive.write_bytes(b"archive")
+    log_path.write_bytes(b"current")
+    os.utime(log_path, (2_000_000_000, 2_000_000_000))
+    monkeypatch.setattr(ha_staging, "STAGING_ROOT", staging_root)
+    monkeypatch.setattr(ha_staging, "LOG_PATH", log_path)
+    monkeypatch.setattr(ha_staging, "LOG_MAX_BYTES", 1)
+    monkeypatch.setattr(ha_staging, "LOG_MAX_ARCHIVES", 3)
+
+    ha_staging.rotate_staging_log()
+
+    rotated = list(staging_root.glob("home-assistant.log.*"))
+    assert not log_path.exists()
+    assert len(rotated) == 3
+    assert sorted(path.read_bytes() for path in rotated) == [
+        b"archive",
+        b"archive",
+        b"current",
+    ]
+
+
+def test_rotate_staging_log_leaves_small_log_untouched(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Do not create an archive for a bounded launcher log."""
+    staging_root = tmp_path / ".staging"
+    staging_root.mkdir()
+    log_path = staging_root / "home-assistant.log"
+    log_path.write_bytes(b"current")
+    monkeypatch.setattr(ha_staging, "STAGING_ROOT", staging_root)
+    monkeypatch.setattr(ha_staging, "LOG_PATH", log_path)
+    monkeypatch.setattr(ha_staging, "LOG_MAX_BYTES", 1024)
+
+    ha_staging.rotate_staging_log()
+
+    assert log_path.read_bytes() == b"current"
+    assert list(staging_root.glob("home-assistant.log.*")) == []
 
 
 def test_restart_preserves_running_process_when_peblar_gate_fails(

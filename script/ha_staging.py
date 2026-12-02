@@ -25,6 +25,8 @@ CONFIG_DIR = STAGING_ROOT / "ha-config"
 STATE_PATH = STAGING_ROOT / "state.json"
 PID_PATH = STAGING_ROOT / "ha.pid"
 LOG_PATH = STAGING_ROOT / "home-assistant.log"
+LOG_MAX_BYTES = 64 * 1024 * 1024
+LOG_MAX_ARCHIVES = 3
 PROC_ROOT = Path("/proc")
 STAGING_CORE_ROOT = STAGING_ROOT / "energy-history" / "ha-core-2026.11.3"
 STAGING_PYTHON = (
@@ -765,6 +767,32 @@ def process_running() -> bool:
     return bool(staging_process_pids())
 
 
+def rotate_staging_log() -> None:
+    """Rotate the launcher log before opening a new staging process."""
+    if LOG_PATH.is_symlink():
+        raise RuntimeError("refusing to rotate a symlinked staging log")
+    try:
+        if LOG_PATH.stat().st_size < LOG_MAX_BYTES:
+            return
+    except FileNotFoundError:
+        return
+
+    timestamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S.%fZ")
+    archive = LOG_PATH.with_name(f"{LOG_PATH.name}.{timestamp}")
+    LOG_PATH.replace(archive)
+    archives = sorted(
+        (
+            path
+            for path in STAGING_ROOT.glob(f"{LOG_PATH.name}.*")
+            if path.is_file() and not path.is_symlink()
+        ),
+        key=lambda path: path.stat().st_mtime,
+        reverse=True,
+    )
+    for old_archive in archives[LOG_MAX_ARCHIVES:]:
+        old_archive.unlink()
+
+
 def start(*, allow_peblar_device_config_patch: bool = False) -> None:
     core_root, python = validate_staging_runtime()
     state = read_state()
@@ -783,8 +811,9 @@ def start(*, allow_peblar_device_config_patch: bool = False) -> None:
     validate_peblar_startup_safety(
         entries, allow_device_config_patch=allow_peblar_device_config_patch
     )
-    PID_PATH.unlink(missing_ok=True)
     STAGING_ROOT.mkdir(parents=True, exist_ok=True)
+    rotate_staging_log()
+    PID_PATH.unlink(missing_ok=True)
     log = LOG_PATH.open("a", encoding="utf-8")
     process = subprocess.Popen(
         [
