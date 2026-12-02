@@ -31,6 +31,8 @@ STAGING_PYTHON = (
     STAGING_ROOT / "energy-history" / "ha-core-2026.11.3-venv" / "bin" / "python"
 )
 STAGING_CORE_VERSION = "2026.11.3"
+STAGING_CORE_COMMIT = "f0e332495eba34fc74960f8ea0ea87e617f90a49"
+PEBLAR_READ_ONLY_CORE_COMMIT = "f0e332495eba34fc74960f8ea0ea87e617f90a49"
 ENTITY_REGISTRY_PATH = CONFIG_DIR / ".storage" / "core.entity_registry"
 LOVELACE_DASHBOARD_PATH = CONFIG_DIR / ".storage" / "lovelace.dashboard_staging"
 LOVELACE_REGISTRY_PATH = CONFIG_DIR / ".storage" / "lovelace_dashboards"
@@ -150,11 +152,15 @@ def validate_peblar_startup_safety(
         entry.get("domain") == "peblar" and entry.get("disabled_by") is None
         for entry in entries
     )
-    if has_enabled_entry and not allow_device_config_patch:
+    if (
+        has_enabled_entry
+        and not allow_device_config_patch
+        and STAGING_CORE_COMMIT != PEBLAR_READ_ONLY_CORE_COMMIT
+    ):
         raise RuntimeError(
             "staging start blocked: the Peblar integration may PATCH charger "
-            "config/user to enable its local API with read-write access; disable "
-            "the Peblar entry or pass the explicit approval flag before startup"
+            "config/user; use the reviewed read-only Core candidate or pass the "
+            "explicit approval flag before startup"
         )
 
 
@@ -163,6 +169,8 @@ def validate_staging_runtime() -> tuple[Path, Path]:
         raise RuntimeError(f"missing staging Core worktree: {STAGING_CORE_ROOT}")
     if not STAGING_PYTHON.is_file():
         raise RuntimeError(f"missing staging Python runtime: {STAGING_PYTHON}")
+
+    validate_core_candidate()
 
     result = subprocess.run(
         [str(STAGING_PYTHON), "-m", "homeassistant", "--version"],
@@ -177,6 +185,24 @@ def validate_staging_runtime() -> tuple[Path, Path]:
             f"staging requires Home Assistant {STAGING_CORE_VERSION}, found {version}"
         )
     return STAGING_CORE_ROOT, STAGING_PYTHON
+
+
+def validate_core_candidate() -> None:
+    """Require staging to run the reviewed Core candidate commit."""
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(STAGING_CORE_ROOT), "rev-parse", "HEAD"],
+            capture_output=True,
+            check=True,
+            text=True,
+        )
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise RuntimeError("cannot verify the staged Core candidate commit") from exc
+    if result.stdout.strip() != STAGING_CORE_COMMIT:
+        raise RuntimeError(
+            "staging Core source is not pinned to the reviewed candidate commit "
+            f"{STAGING_CORE_COMMIT}"
+        )
 
 
 def validate_growatt_candidate() -> None:

@@ -3,7 +3,7 @@
 import json
 from pathlib import Path
 import subprocess
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -49,18 +49,59 @@ def test_validate_staging_runtime_uses_pinned_core_release(
     python = tmp_path / "venv" / "bin" / "python"
     python.parent.mkdir(parents=True)
     python.touch()
-    completed = subprocess.CompletedProcess(
-        args=[], returncode=0, stdout="2026.11.3\n", stderr=""
+    run = Mock(
+        side_effect=[
+            subprocess.CompletedProcess(
+                args=[],
+                returncode=0,
+                stdout=f"{ha_staging.STAGING_CORE_COMMIT}\n",
+                stderr="",
+            ),
+            subprocess.CompletedProcess(
+                args=[], returncode=0, stdout="2026.11.3\n", stderr=""
+            ),
+        ]
     )
-    run = Mock(return_value=completed)
     monkeypatch.setattr(ha_staging, "STAGING_CORE_ROOT", core_root)
     monkeypatch.setattr(ha_staging, "STAGING_PYTHON", python)
     monkeypatch.setattr(ha_staging.subprocess, "run", run)
 
     assert ha_staging.validate_staging_runtime() == (core_root, python)
+    assert run.call_args_list == [
+        call(
+            ["git", "-C", str(core_root), "rev-parse", "HEAD"],
+            capture_output=True,
+            check=True,
+            text=True,
+        ),
+        call(
+            [str(python), "-m", "homeassistant", "--version"],
+            cwd=core_root,
+            capture_output=True,
+            check=True,
+            text=True,
+        ),
+    ]
+
+
+def test_validate_core_candidate_commit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Require the persistent staging link to use the reviewed Core commit."""
+    core_root = tmp_path / "core"
+    core_root.mkdir()
+    run = Mock(
+        return_value=subprocess.CompletedProcess(
+            args=[], returncode=0, stdout=f"{ha_staging.STAGING_CORE_COMMIT}\n", stderr=""
+        )
+    )
+    monkeypatch.setattr(ha_staging, "STAGING_CORE_ROOT", core_root)
+    monkeypatch.setattr(ha_staging.subprocess, "run", run)
+
+    ha_staging.validate_core_candidate()
+
     run.assert_called_once_with(
-        [str(python), "-m", "homeassistant", "--version"],
-        cwd=core_root,
+        ["git", "-C", str(core_root), "rev-parse", "HEAD"],
         capture_output=True,
         check=True,
         text=True,
@@ -88,9 +129,20 @@ def test_validate_staging_runtime_rejects_wrong_version(
         ha_staging.subprocess,
         "run",
         Mock(
-            return_value=subprocess.CompletedProcess(
-                args=[], returncode=0, stdout=f"{reported_version}\n", stderr=""
-            )
+            side_effect=[
+                subprocess.CompletedProcess(
+                    args=[],
+                    returncode=0,
+                    stdout=f"{ha_staging.STAGING_CORE_COMMIT}\n",
+                    stderr="",
+                ),
+                subprocess.CompletedProcess(
+                    args=[],
+                    returncode=0,
+                    stdout=f"{reported_version}\n",
+                    stderr="",
+                ),
+            ]
         ),
     )
 
@@ -205,9 +257,12 @@ def test_validate_control_automations_guards_new_hardware_writer() -> None:
         ha_staging.validate_control_automation_content(new_writer, new_writer)
 
 
-def test_validate_peblar_startup_safety_blocks_enabled_entry() -> None:
+def test_validate_peblar_startup_safety_blocks_unreviewed_core(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Block setup that could change the charger's local API access settings."""
     entries = [{"domain": "peblar", "disabled_by": None}]
+    monkeypatch.setattr(ha_staging, "STAGING_CORE_COMMIT", "unreviewed")
 
     with pytest.raises(RuntimeError, match="may PATCH charger config/user"):
         ha_staging.validate_peblar_startup_safety(entries)
@@ -219,13 +274,18 @@ def test_validate_peblar_startup_safety_blocks_enabled_entry() -> None:
         pytest.param(
             [{"domain": "peblar", "disabled_by": "user"}], False, id="disabled"
         ),
+        pytest.param(
+            [{"domain": "peblar", "disabled_by": None}],
+            False,
+            id="reviewed-read-only-core",
+        ),
         pytest.param([{"domain": "peblar", "disabled_by": None}], True, id="approved"),
     ],
 )
 def test_validate_peblar_startup_safety_allows_authorized_state(
     entries: list[dict[str, object]], allow_device_config_patch: bool
 ) -> None:
-    """Allow startup only for disabled or explicitly authorized Peblar state."""
+    """Allow startup for disabled or explicitly safe Peblar state."""
     ha_staging.validate_peblar_startup_safety(
         entries, allow_device_config_patch=allow_device_config_patch
     )
@@ -245,6 +305,7 @@ def test_start_does_not_spawn_home_assistant_with_active_peblar(
     )
     monkeypatch.setattr(ha_staging, "read_state", Mock(return_value={}))
     monkeypatch.setattr(ha_staging, "validate", Mock())
+    monkeypatch.setattr(ha_staging, "STAGING_CORE_COMMIT", "unreviewed")
     monkeypatch.setattr(ha_staging, "process_running", Mock(return_value=False))
     monkeypatch.setattr(
         ha_staging,
@@ -277,6 +338,7 @@ def test_restart_preserves_running_process_when_peblar_gate_fails(
     )
     monkeypatch.setattr(ha_staging, "read_state", Mock(return_value={}))
     monkeypatch.setattr(ha_staging, "validate", Mock())
+    monkeypatch.setattr(ha_staging, "STAGING_CORE_COMMIT", "unreviewed")
     monkeypatch.setattr(
         ha_staging,
         "load_entries",
