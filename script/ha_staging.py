@@ -67,6 +67,9 @@ GROWATT_SOURCE = (
 GROWATT_MODBUS_REPOSITORY = Path("/workspaces/Growatt_ModbusTCP-ha-migration")
 GROWATT_MODBUS_COMMIT = "a8e52506e5d9262027f38f3f9c18cf0380019366"
 GROWATT_MODBUS_SOURCE = GROWATT_MODBUS_REPOSITORY / "custom_components" / "growatt_modbus"
+TIGO_REPOSITORY = REPO_ROOT / "external" / "tigosolar-online"
+TIGO_COMMIT = "dcd47546cfc5fc7be9efa6b62923c1ca53097947"
+TIGO_SOURCE = TIGO_REPOSITORY / "custom_components" / "tigo"
 EMS_PROJECT_ROOT = REPO_ROOT / "external" / "home-energy-manager"
 EMS_CONTRACT_SOURCE = EMS_PROJECT_ROOT / "ems_contract"
 EMS_SHADOW_SOURCE = EMS_PROJECT_ROOT / "custom_components" / "ems_shadow"
@@ -191,6 +194,24 @@ def validate_growatt_candidate() -> None:
         raise RuntimeError(
             "staging Growatt source is not pinned to the reviewed candidate commit "
             f"{GROWATT_MODBUS_COMMIT}"
+        )
+
+
+def validate_tigo_candidate() -> None:
+    """Require staging to load the reviewed Tigo integration commit."""
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(TIGO_REPOSITORY), "rev-parse", "HEAD"],
+            capture_output=True,
+            check=True,
+            text=True,
+        )
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise RuntimeError("cannot verify the staged Tigo candidate commit") from exc
+    if result.stdout.strip() != TIGO_COMMIT:
+        raise RuntimeError(
+            "staging Tigo source is not pinned to the reviewed candidate commit "
+            f"{TIGO_COMMIT}"
         )
 
 
@@ -570,6 +591,7 @@ def validate(state: dict[str, Any]) -> None:
     if not CONFIG_DIR.is_dir():
         raise RuntimeError(f"staging config does not exist: {CONFIG_DIR}")
     validate_growatt_candidate()
+    validate_tigo_candidate()
     if CONFIG_DIR.resolve() == Path("/config").resolve():
         raise RuntimeError("staging config resolves to production /config")
     if "5020" in (CONFIG_DIR / "configuration.yaml").read_text(encoding="utf-8"):
@@ -626,6 +648,7 @@ def validate(state: dict[str, Any]) -> None:
         raise RuntimeError("staging source has no growatt_modbus config entry")
     for name, source in (
         ("growatt_modbus", GROWATT_MODBUS_SOURCE),
+        ("tigo", TIGO_SOURCE),
         ("ems_contract", EMS_CONTRACT_SOURCE),
         ("ems_shadow", EMS_SHADOW_SOURCE),
     ):

@@ -138,6 +138,40 @@ def test_validate_growatt_candidate_commit(
     )
 
 
+@pytest.mark.parametrize(
+    ("reported_commit", "matches"),
+    [
+        pytest.param(ha_staging.TIGO_COMMIT, True, id="reviewed-commit"),
+        pytest.param("different-commit", False, id="unreviewed-commit"),
+    ],
+)
+def test_validate_tigo_candidate_commit(
+    monkeypatch: pytest.MonkeyPatch,
+    reported_commit: str,
+    matches: bool,
+) -> None:
+    """Require the persistent staging link to use the reviewed Tigo commit."""
+    run = Mock(
+        return_value=subprocess.CompletedProcess(
+            args=[], returncode=0, stdout=f"{reported_commit}\n", stderr=""
+        )
+    )
+    monkeypatch.setattr(ha_staging.subprocess, "run", run)
+
+    if matches:
+        ha_staging.validate_tigo_candidate()
+    else:
+        with pytest.raises(RuntimeError, match="not pinned"):
+            ha_staging.validate_tigo_candidate()
+
+    run.assert_called_once_with(
+        ["git", "-C", str(ha_staging.TIGO_REPOSITORY), "rev-parse", "HEAD"],
+        capture_output=True,
+        check=True,
+        text=True,
+    )
+
+
 def test_validate_control_automations_requires_disabled_defaults() -> None:
     """Refuse an enabled controller automation in the staging copy."""
     source = Path("script/ha_staging_automations.yaml").read_text(encoding="utf-8")
