@@ -25,6 +25,7 @@ async def test_load_unload_config_entry(
 
     assert mock_config_entry.state is ConfigEntryState.LOADED
     assert len(mock_peblar.login.mock_calls) == 1
+    mock_peblar.rest_api.assert_awaited_once_with()
 
     await hass.config_entries.async_unload(mock_config_entry.entry_id)
     await hass.async_block_till_done()

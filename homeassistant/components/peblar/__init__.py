@@ -4,7 +4,6 @@ import asyncio
 
 from aiohttp import CookieJar
 from peblar import (
-    AccessMode,
     Peblar,
     PeblarAuthenticationError,
     PeblarConnectionError,
@@ -60,7 +59,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: PeblarConfigEntry) -> No
     try:
         await peblar.login(password=entry.data[CONF_PASSWORD])
         system_information = await peblar.system_information()
-        api = await peblar.rest_api(enable=True, access_mode=AccessMode.READ_WRITE)
+        api = await peblar.rest_api()
     except PeblarConnectionError as err:
         raise ConfigEntryNotReady(
             translation_domain=DOMAIN,
